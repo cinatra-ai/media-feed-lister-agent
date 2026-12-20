@@ -313,8 +313,12 @@
         "cinatra": {
           "riskClass": "read_only",
           "requiresApproval": false,
+          "tools": [
+            "media_feed_podcast_list",
+            "media_feed_youtube_list"
+          ],
           "packageName": "@cinatra-ai/media-feed-lister-agent",
-          "description": "Single ApiNode -> /api/llm-bridge. The agent's operating instructions are inline in data.system (no embedded skill bundle). metadata.cinatra.toolboxes is INTENTIONALLY OMITTED so the always-injected Cinatra self-MCP tools remain available to the LLM, including media_feed_youtube_list and media_feed_podcast_list."
+          "description": "Single ApiNode -> /api/llm-bridge. The agent's operating instructions are inline in data.system (no embedded skill bundle). metadata.cinatra.tools declares the two tools this step may use, the media feeds connector's media_feed_podcast_list and media_feed_youtube_list, which the model reaches through the injected Cinatra self-MCP; the step is offered those two tools and no other, and metadata.cinatra.toolboxes is not declared."
         }
       }
     },
