@@ -35,7 +35,20 @@ const OFFER_PKG = JSON.parse(readFileSync(path.join(root, "package.json"), "utf8
 const OFFER_BUILTIN_KINDS = ["shell", "container_skills", "web_search", "sandbox_execution"];
 const OFFER_SKILL_KINDS = ["shell", "container_skills"];
 const OFFER_TEMPLATE = /\{\{[\s\S]*?\}\}|\{#[\s\S]*?#\}/g;
+// A call to a name with an underscore that is neither a built-in kind nor a consumed primitive.
 const OFFER_CALL = /\b([a-z][a-z0-9]*(?:_[a-z0-9]+)+)\(/g;
+// The names to look for come from the built-in kinds and the consumed primitives, not from a shape pattern,
+// so a built-in kind without an underscore (shell) is found too.
+const offerKnownTools = () => [...new Set([...OFFER_BUILTIN_KINDS, ...offerConsumed])];
+const offerUnknownCalls = (step) => {
+  const out = new Set();
+  for (const raw of offerStrings(step.data ?? {})) {
+    for (const m of raw.replace(OFFER_TEMPLATE, " ").matchAll(OFFER_CALL)) {
+      if (!offerKnownTools().includes(m[1])) out.add(m[1]);
+    }
+  }
+  return [...out];
+};
 const offerStrings = (v, out = []) => {
   if (typeof v === "string") out.push(v);
   else if (Array.isArray(v)) for (const x of v) offerStrings(x, out);
@@ -57,7 +70,8 @@ const offerModelSteps = (node, found = new Map()) => {
 const offerToolsNamed = (step) => {
   const names = new Set();
   for (const raw of offerStrings(step.data ?? {})) {
-    for (const m of raw.replace(OFFER_TEMPLATE, " ").matchAll(OFFER_CALL)) names.add(m[1]);
+    const text = raw.replace(OFFER_TEMPLATE, " ");
+    for (const known of offerKnownTools()) if (new RegExp(`\\b${known}\\(`).test(text)) names.add(known);
   }
   for (const id of step.data?.toolbox_ids ?? []) names.add(id);
   if (typeof step.data?.tool === "string") names.add(step.data.tool);
@@ -81,6 +95,7 @@ test("every model step declares the tools it may use, in the form the run reads,
       assert.equal(name, name.toLowerCase(), `${id}: ${name} is lower case`);
     }
     assert.equal(new Set(list).size, list.length, `${id}: no name twice`);
+    assert.deepEqual(offerUnknownCalls(step), [], `${id}: its text calls a tool that is neither a built-in kind nor consumed`);
     const wanted = [...offerToolsNamed(step), ...(offerReadsASkill ? OFFER_SKILL_KINDS : [])];
     assert.deepEqual([...list].sort(), [...new Set(wanted)].sort(), `${id}: the list is exactly the tools it uses`);
     for (const name of list) {
@@ -90,6 +105,13 @@ test("every model step declares the tools it may use, in the form the run reads,
       );
     }
   }
+});
+
+test("a built-in kind without an underscore is found in a step's text: a made-up step that calls shell(...) must list shell", () => {
+  const madeUp = { data: { system: "Read the skill with shell({ command: \"cat SKILL.md\" }) first, then answer.", user: "Do it for {{ shell(x) }}." } };
+  assert.deepEqual(offerToolsNamed(madeUp), ["shell"]);
+  assert.notDeepEqual([], offerToolsNamed(madeUp), "a step that calls shell(...) with an empty list would pass");
+  assert.deepEqual(offerToolsNamed({ data: { system: "No call here, only the word shell." } }), []);
 });
 
 test("the list step is offered exactly the two feed tools: no skill, no toolbox, and both tools consumed by the package", () => {
