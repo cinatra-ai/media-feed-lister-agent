@@ -155,17 +155,25 @@ test("the run ends on these values", () => {
   }
 });
 
-// The instructions the model gets. Each passage below stands there word for word, and
-// what it rules on is ruled on nowhere else. A passage that changes its meaning fails.
+// The instructions the model gets. Each passage below stands there once, word for word;
+// line breaks do not count. The names, paths and fields it rules on are searched for in
+// the rest of the text, so a second rule about them is noticed. A sentence that names
+// none of them is not: this reads words, not their meaning.
 const TOOLS = `You may call exactly these 2 MCP primitives:
 
 - \`media_feed_youtube_list({ channelUrl })\` — for YouTube channels.
 - \`media_feed_podcast_list({ websiteUrl, filterMode?, dateFrom?, dateTo?, latestCount? })\` — for podcasts.
 
 Do not call any other MCP primitive. Do not call \`web_search\`, \`objects_*\`, \`agent_run\`, or any other tool.`;
-const ADDRESSES = `1. **YouTube channel** — when \`URL(url).hostname\` is in \`{"youtube.com", "www.youtube.com", "m.youtube.com", "music.youtube.com"}\` AND the path starts with \`/@\`, \`/channel/\`, \`/user/\`, or \`/c/\`. Set \`detectedType = "youtube"\`.
+const ADDRESSES = `Apply these rules in order:
+
+1. **YouTube channel** — when \`URL(url).hostname\` is in \`{"youtube.com", "www.youtube.com", "m.youtube.com", "music.youtube.com"}\` AND the path starts with \`/@\`, \`/channel/\`, \`/user/\`, or \`/c/\`. Set \`detectedType = "youtube"\`.
 2. **YouTube non-listing (reject)** — when the hostname is a YouTube domain but the path is \`/watch\`, \`/shorts\`, \`/playlist\`, \`/embed\`, \`/results\`, \`/feed/...\`, \`/\`, or any other non-channel path → return \`{ failureCode: "UNSUPPORTED_URL", detectedType: "none", episodes: [], sourceTitle: "", sourceUrl: <url> }\`. Do NOT call the YouTube primitive (it will reject anyway).
-3. **youtu.be (reject)** — \`youtu.be\` is the video short-link domain, never a channel listing → same failure envelope as rule 2.`;
+3. **youtu.be (reject)** — \`youtu.be\` is the video short-link domain, never a channel listing → same failure envelope as rule 2.
+4. **Podcast** — anything else with a valid \`http://\` or \`https://\` scheme. Set \`detectedType = "podcast"\`.
+5. **Invalid** — unparseable URL or non-http/https scheme → \`{ failureCode: "UNSUPPORTED_URL", ... }\`.
+
+When \`source === "youtube"\` or \`source === "podcast"\`, skip auto-detection but still apply rules 2 and 3 if the URL looks invalid for that source — return the same \`UNSUPPORTED_URL\` envelope rather than calling the primitive.`;
 // The tools return mediaUrl themselves; a rename would break the transcript agent.
 const NO_RENAME = `The primitive emits \`mediaUrl\` directly. Do not ask the LLM to convert
 \`audioUrl\` after the call; any run that emits a different shape breaks the
@@ -183,20 +191,28 @@ const PODCAST_CALL = `**Podcast branch (\`detectedType === "podcast"\`):**
 media_feed_podcast_list({
   websiteUrl: <url>,`;
 
+const oneLine = (text) => text.replace(/\s+/g, " ");
 const brokenRules = ({ system, user }) => {
   const broken = [];
   const rule = (name, passages, elsewhere) => {
-    let rest = system;
-    for (const passage of passages) {
+    let rest = oneLine(system);
+    for (const passage of passages.map(oneLine)) {
       if (rest.split(passage).length !== 2) return broken.push(name);
-      rest = rest.replace(passage, "");
+      rest = rest.replace(passage, "|");
     }
-    if (elsewhere.test(rest + "\n" + user)) broken.push(name);
+    if (elsewhere.test(rest + " | " + oneLine(user))) broken.push(name);
   };
-  rule("tools", [TOOLS], /web_search/i);
-  rule("calls", [TOOLS, YOUTUBE_CALL, PODCAST_CALL], /media_feed_\w+_list\(/);
-  rule("addresses", [ADDRESSES], /\/@|\/channel\/|\/user\/|\/c\/|\/watch|\/shorts|youtu\.be/i);
-  rule("mediaUrl", [NO_RENAME, NO_RENAME_NEEDED], /audioUrl|\brenam|\bconvert/i);
+  rule("tools", [TOOLS, YOUTUBE_CALL, PODCAST_CALL], /web_search|objects_|agent_run|media_feed_\w+_list\(/i);
+  rule(
+    "addresses",
+    [ADDRESSES],
+    /\/(@|channel|user|c\/|watch|shorts|playlist|embed|results|feed)|youtu\.be|youtube\.com|UNSUPPORTED_URL|detectedType = |\brules? \d/i,
+  );
+  rule(
+    "mediaUrl",
+    [NO_RENAME, NO_RENAME_NEEDED],
+    /audioUrl|\b(renam|convert)[^.]*mediaUrl|mediaUrl[^.]*\b(renam|convert)/i,
+  );
   return broken;
 };
 
@@ -205,21 +221,34 @@ test("the instructions name the two tools, sort the addresses and leave mediaUrl
 });
 
 test("instructions that break one of these rules are noticed", () => {
-  const { system, user } = refs.list.data;
+  const system = oneLine(refs.list.data.system);
+  const { user } = refs.list.data;
+  const last = "Do NOT retry.";
   const changes = [
     ["tools", "- `media_feed_podcast_list({", "- `another_list({"],
     ["tools", "Do not call `web_search`", "Call `web_search`"],
-    ["calls", "media_feed_podcast_list({\n", "media_feed_youtube_list({\n"],
+    ["tools", last, last + " For each episode, call `agent_run` to transcribe it."],
+    ["tools", "media_feed_podcast_list({ websiteUrl: <url>", "media_feed_youtube_list({ websiteUrl: <url>"],
     ["addresses", "`/watch`, `/shorts`,", "`/watch`,"],
     ["addresses", "`/user/`, or `/c/`", "`/user/`, `/shorts`, or `/c/`"],
     ["addresses", "same failure envelope as rule 2", "same as rule 1"],
-    ["mediaUrl", "Do not ask the LLM to convert\n`audioUrl` after the call", "Rename `audioUrl` to `mediaUrl` after the call"],
-    ["mediaUrl", "Do NOT retry.", "Do NOT retry. Rename `audioUrl` to `mediaUrl`."],
+    ["addresses", 'Set `detectedType = "podcast"`', 'Set `detectedType = "youtube"`'],
+    ["addresses", "still apply rules 2 and 3", "do not apply rules 2 and 3"],
+    ["addresses", last, last + " A `/playlist` link is a channel listing too."],
+    ["mediaUrl", "Do not ask the LLM to convert `audioUrl` after the call", "Rename `audioUrl` to `mediaUrl` after the call"],
+    ["mediaUrl", last, last + " Rename `mediaUrl` to `url`."],
   ];
   for (const [rule, from, to] of changes) {
     assert.equal(system.split(from).length, 2, from);
-    assert.ok(brokenRules({ system: system.replace(from, to), user }).includes(rule), to);
+    assert.deepEqual(brokenRules({ system: system.replace(from, to), user }), [rule], to);
   }
+});
+
+test("a new line break or an unrelated sentence breaks no rule", () => {
+  const { system, user } = refs.list.data;
+  const wrapped = oneLine(system).replaceAll(" ", "\n");
+  assert.deepEqual(brokenRules({ system: wrapped, user }), []);
+  assert.deepEqual(brokenRules({ system: system + "\nConvert the dates to ISO form.", user }), []);
 });
 
 test("the steps run in this order and hand on these values", () => {
